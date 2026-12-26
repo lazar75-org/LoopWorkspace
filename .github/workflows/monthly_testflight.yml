@@ -66,6 +66,21 @@ jobs:
             const firstDay = (month) => 1 + (weekday - new Date(month + '-01T00:00:00Z').getUTCDay() + 7) % 7;
             const firstDate = (month) => month + '-' + String(firstDay(month)).padStart(2, '0');
             const workflow = '/actions/workflows/' + buildFile;
+            const reenableStates = ['disabled_manually', 'disabled_inactivity'];
+
+            async function ensureBuildActive() {
+              const { state } = await api(workflow);
+              if (state === 'active') return;
+              if (!reenableStates.includes(state)) {
+                throw new Error('The build workflow is ' + state + ' and needs review.');
+              }
+              await api(workflow + '/enable', 'PUT');
+              const current = await api(workflow);
+              if (current.state !== 'active') {
+                throw new Error('GitHub still reports the build workflow as ' + current.state + '.');
+              }
+              report('Re-enabled 4. Build Loop before starting the scheduled work.');
+            }
 
             if (preview) {
               const build = await api(workflow);
@@ -76,7 +91,11 @@ jobs:
               const upcoming = today < earliest ? firstDate('2027-01') : firstDate(day > firstDay(cycle) ? nextMonth : cycle);
               report('Preview: next monthly start date (UTC) is ' + upcoming + '.');
               report('Build workflow: ' + build.state + '. Upstream commits missing: ' + comparison.behind_by + '.');
-              if (build.state !== 'active') throw new Error('Enable the existing build workflow before scheduling builds.');
+              if (reenableStates.includes(build.state) && enabled) {
+                report('Preview: would re-enable 4. Build Loop before a scheduled build or retry.');
+              } else if (build.state !== 'active' && enabled) {
+                throw new Error('The build workflow is ' + build.state + ' and needs review.');
+              }
               return;
             }
             if (!enabled || today < earliest || day < firstDay(cycle)) {
@@ -96,6 +115,7 @@ jobs:
                 report('The initial build window for ' + cycle + ' has closed.');
                 return;
               }
+              await ensureBuildActive();
               await api(workflow + '/dispatches', 'POST', { ref: branch, inputs: { monthly_cycle: cycle } });
               report('GitHub accepted the monthly build for ' + cycle + '.');
               return;
@@ -131,6 +151,7 @@ jobs:
                 return;
               }
             }
+            await ensureBuildActive();
             await api(runPath + '/rerun-failed-jobs', 'POST');
             report('GitHub accepted a retry of the failed jobs for ' + link + '.');
           }
