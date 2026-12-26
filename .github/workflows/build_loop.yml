@@ -1,11 +1,12 @@
 name: 4. Build Loop
-run-name: Build Loop (${{ github.ref_name }})
+run-name: Build Loop (${{ github.ref_name }})${{ inputs.monthly_cycle && format(' [monthly {0}]', inputs.monthly_cycle) || '' }}
 on:
   workflow_dispatch:
-  schedule:
-    # Check for updates every Sunday
-    #   Later logic builds if there are updates or if it is the 2nd Sunday of the month
-    - cron: "33 7 * * 0" # Sunday at UTC 7:33
+    inputs:
+      monthly_cycle:
+        description: Month assigned by the monthly TestFlight workflow
+        type: string
+        required: false
 
 env:
   GH_PAT: ${{ secrets.GH_PAT }}
@@ -22,10 +23,9 @@ jobs:
     permissions:
       contents: write
     outputs:
-      NEW_COMMITS: ${{ steps.sync.outputs.has_new_commits }}
-      IS_SECOND_IN_MONTH: ${{ steps.date-check.outputs.is_second_instance }}
+      BUILD_REF: ${{ steps.verify-upstream.outputs.build_ref }}
 
-    # Check GH_PAT, sync repository, check day in month
+    # Check workflow access and sync the configured upstream branch.
     steps:
 
       - name: Access
@@ -109,6 +109,23 @@ jobs:
           upstream_sync_branch: ${{ env.UPSTREAM_BRANCH }}
           upstream_sync_repo: ${{ env.UPSTREAM_REPO }}
 
+      - name: Verify the monthly build includes current upstream code
+        id: verify-upstream
+        if: inputs.monthly_cycle
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          upstream_sha=$(gh api "repos/$UPSTREAM_REPO/commits/$UPSTREAM_BRANCH" --jq .sha)
+          build_ref=$(gh api "repos/$GITHUB_REPOSITORY/commits/$TARGET_BRANCH" --jq .sha)
+          behind=$(gh api "repos/$GITHUB_REPOSITORY/compare/$upstream_sha...$build_ref?per_page=1" --jq .behind_by)
+          if [[ "$behind" != '0' ]]; then
+            echo "::error::$TARGET_BRANCH is missing commits from $UPSTREAM_REPO/$UPSTREAM_BRANCH. Review the upstream sync before building."
+            exit 1
+          fi
+          echo "build_ref=$build_ref" >> "$GITHUB_OUTPUT"
+          echo "Build commit $build_ref includes upstream $UPSTREAM_REPO@$upstream_sha." >> "$GITHUB_STEP_SUMMARY"
+
       # Display a sample message based on the sync output var 'has_new_commits'
       - name: New commits found
         if: |
@@ -122,12 +139,6 @@ jobs:
           vars.SCHEDULED_SYNC != 'false' && steps.sync.outputs.has_new_commits == 'false'
         run: echo "There were no new commits."
 
-      - name: Show value of 'has_new_commits'
-        if: steps.workflow-permission.outputs.has_permission == 'true' && vars.SCHEDULED_SYNC != 'false'
-        run: |
-          echo ${{ steps.sync.outputs.has_new_commits }}
-          echo "NEW_COMMITS=${{ steps.sync.outputs.has_new_commits }}" >> $GITHUB_OUTPUT
-
       - name: Show scheduled build configuration message
         if: steps.workflow-permission.outputs.has_permission != 'true'
         run: |
@@ -137,42 +148,6 @@ jobs:
           echo "If you want to enable automatic builds and updates for your Loop, please follow the instructions \
                 under the following path <code>LoopWorkspace/fastlane/testflight.md</code>." >> $GITHUB_STEP_SUMMARY
 
-      # Set a logic flag if this is the second instance of this day-of-week in this month
-      - name: Check if this is the second time this day-of-week happens this month
-        id: date-check
-        run: |
-          DAY_OF_MONTH=$(date +%-d)
-          WEEK_OF_MONTH=$(( ($(date +%-d) - 1) / 7 + 1 ))
-          if [[ $WEEK_OF_MONTH -eq 2 ]]; then
-            echo "is_second_instance=true" >> "$GITHUB_OUTPUT"
-          else
-            echo "is_second_instance=false" >> "$GITHUB_OUTPUT"
-          fi
-
-  # When a scheduled run finds nothing new to build, cancel the run so it shows
-  # as "cancelled" instead of "success" — a green check should always mean a
-  # new build was made.
-  cancel_when_no_build:
-    needs: check_status
-    name: Cancel run when there is nothing to build
-    runs-on: ubuntu-26.04
-    permissions:
-      actions: write
-    if: |
-      github.event_name == 'schedule' &&
-        !(vars.SCHEDULED_BUILD != 'false' && needs.check_status.outputs.IS_SECOND_IN_MONTH == 'true') &&
-        !(vars.SCHEDULED_SYNC != 'false' && needs.check_status.outputs.NEW_COMMITS == 'true')
-    steps:
-      - name: Cancel the run
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          echo "Repository is up to date and no monthly build is due — cancelling this run so it is not reported as a successful build." >> "$GITHUB_STEP_SUMMARY"
-          gh run cancel ${{ github.run_id }} --repo ${{ github.repository }}
-          # Keep the job alive until the cancellation lands, so the run ends as
-          # "cancelled" rather than completing successfully first.
-          sleep 300
-
   # Checks if Distribution certificate is present and valid, optionally nukes and
   # creates new certs if the repository variable ENABLE_NUKE_CERTS == 'true'
   # only run if a build is planned
@@ -181,10 +156,6 @@ jobs:
       name: Check certificates
       uses: ./.github/workflows/create_certs.yml
       secrets: inherit
-      if: |
-        github.event_name == 'workflow_dispatch' ||
-          (vars.SCHEDULED_BUILD != 'false' && needs.check_status.outputs.IS_SECOND_IN_MONTH == 'true') ||
-          (vars.SCHEDULED_SYNC != 'false' && needs.check_status.outputs.NEW_COMMITS == 'true' )
 
   # Builds Loop
   build:
@@ -193,11 +164,6 @@ jobs:
     runs-on: xcode-27
     permissions:
       contents: write
-    if:
-      | # builds with manual start; if scheduled: once a month or when new commits are found
-      github.event_name == 'workflow_dispatch' ||
-        (vars.SCHEDULED_BUILD != 'false' && needs.check_status.outputs.IS_SECOND_IN_MONTH == 'true') ||
-        (vars.SCHEDULED_SYNC != 'false' && needs.check_status.outputs.NEW_COMMITS == 'true' )
     steps:
       - name: Select Xcode version
         run: "sudo xcode-select --switch /Applications/Xcode_27.1.app/Contents/Developer"
@@ -207,7 +173,7 @@ jobs:
         with:
           token: ${{ secrets.GH_PAT }}
           submodules: recursive
-          ref: ${{ env.TARGET_BRANCH }}
+          ref: ${{ needs.check_status.outputs.BUILD_REF || env.TARGET_BRANCH }}
       
       # Customize Loop: Download and apply patches
       - name: Customize Loop
